@@ -12,3 +12,8 @@ target-version = "py311"
 [tool.ruff.lint]
 # E/W: pycodestyle(스타일), F: pyflakes(미사용 변수·import 등), I: import 정렬
 select = ["E", "W", "F", "I"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# 어느 경로에서 pytest를 실행해도 루트의 main.py를 import할 수 있게 한다.
+pythonpath = ["."]
