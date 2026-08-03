@@ -1,14 +1,16 @@
 """SKALA Day 1 종합 실습 (수집 · 검증 · 품질 파이프라인)
-공개 API 3개를 비동기로 동시 수집한다.
+공개 API 3개를 비동기로 동시 수집하고, Pydantic v2로 스키마를 검증한다.
 
 실행: python main.py
 """
 
 import asyncio
 import time
+from datetime import datetime
 from typing import Any
 
 import httpx
+from pydantic import BaseModel, Field, ValidationError
 
 # 서울(37.5665, 126.9780) 3일치 시간대별 기온·강수확률
 WEATHER_URL = (
@@ -35,6 +37,44 @@ REQUEST_TIMEOUT = 10.0
 
 class CollectionError(Exception):
     """수집 실패. httpx의 여러 오류를 하나의 타입으로 감싼다."""
+
+
+class WeatherHourly(BaseModel):
+    """서울의 특정 시각 기온·강수확률 한 건."""
+
+    # 문자열을 datetime으로 변환한다.
+    time: datetime
+    # 지구에서 관측 가능한 범위를 벗어나면 센서나 파싱 오류로 본다.
+    temperature_2m: float = Field(ge=-60.0, le=60.0)
+    # 확률이므로 0~100을 벗어날 수 없다.
+    precipitation_probability: int = Field(ge=0, le=100)
+
+
+class CountryInfo(BaseModel):
+    """한국(KOR)의 국가 기본 정보."""
+
+    name: str
+    capital: str
+    region: str
+    population: int = Field(ge=0)
+    area: float = Field(gt=0)
+    latitude: float = Field(ge=-90.0, le=90.0)
+    longitude: float = Field(ge=-180.0, le=180.0)
+    currency_code: str = Field(min_length=3, max_length=3)
+    language: str
+
+
+class IpInfo(BaseModel):
+    """조회한 IP의 지리 정보."""
+
+    query: str
+    status: str
+    country: str
+    city: str
+    lat: float = Field(ge=-90.0, le=90.0)
+    lon: float = Field(ge=-180.0, le=180.0)
+    timezone: str
+    isp: str
 
 
 async def fetch_json(client: httpx.AsyncClient, name: str, url: str) -> dict[str, Any]:
@@ -98,6 +138,152 @@ async def measure_sequential_vs_concurrent() -> tuple[float, float]:
     return sequential, concurrent
 
 
+def parse_weather(raw: dict[str, Any]) -> list[WeatherHourly]:
+    """Open-Meteo 응답을 시간대별 레코드 리스트로 바꾼다.
+
+    원본은 필드별 배열이 따로 오는 구조이기에 표로 저장하려면 행 단위로 뒤집어야 한다.
+    """
+    hourly = raw["hourly"]
+    times = hourly["time"]
+    temperatures = hourly["temperature_2m"]
+    probabilities = hourly["precipitation_probability"]
+
+    # 길이가 다른 상태로 zip하면 파이썬이 짧은 쪽에 맞춰 조용히 잘라 버린다.
+    # 오류도 안 나고 데이터도 남아서 가장 알아채기 어려운 오염이 되므로 먼저 확인한다.
+    if not (len(times) == len(temperatures) == len(probabilities)):
+        raise ValueError("hourly 배열들의 길이가 서로 다릅니다.")
+
+    return [
+        WeatherHourly(time=t, temperature_2m=temp, precipitation_probability=prob)
+        for t, temp, prob in zip(times, temperatures, probabilities)
+    ]
+
+
+def parse_country(raw: dict[str, Any]) -> CountryInfo:
+    """Countries.dev 응답에서 필요한 필드만 뽑아 검증한다.
+
+    위경도와 통화, 언어가 배열 안에 들어 있어 표의 한 행으로 바로 옮길 수 없다.
+    """
+    latitude, longitude = raw["latlng"]
+    currency_code = raw["currencies"][0]["code"]
+
+    # 통화 코드는 ISO 4217 규격상 대문자다.
+    if not currency_code.isupper():
+        raise ValueError(f"통화 코드는 대문자여야 합니다: {currency_code}")
+
+    return CountryInfo(
+        name=raw["name"],
+        capital=raw["capital"],
+        region=raw["region"],
+        population=raw["population"],
+        area=raw["area"],
+        latitude=latitude,
+        longitude=longitude,
+        currency_code=currency_code,
+        language=raw["languages"][0]["name"],
+    )
+
+
+def parse_ip(raw: dict[str, Any]) -> IpInfo:
+    """ip-api 응답에서 필요한 필드만 뽑아 검증한다."""
+    # ip-api는 조회에 실패해도 HTTP 200을 준다. raise_for_status()만 믿으면
+    # {"status": "fail"} 응답을 정상 데이터로 저장하게 되므로 본문을 직접 확인한다.
+    if raw["status"] != "success":
+        raise ValueError(f"ip-api 조회 실패: {raw['status']}")
+
+    return IpInfo(
+        query=raw["query"],
+        status=raw["status"],
+        country=raw["country"],
+        city=raw["city"],
+        lat=raw["lat"],
+        lon=raw["lon"],
+        timezone=raw["timezone"],
+        isp=raw["isp"],
+    )
+
+
+def validate_all(collected: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """수집 결과 전체를 검증한다.
+
+    API별로 try/except를 걸어 한 곳이 실패해도 나머지 검증은 계속한다.
+    실패한 API는 반환값에서 빠지므로 저장 단계로 넘어가지 않는다.
+    """
+    parsers = {
+        "weather": parse_weather,
+        "country": parse_country,
+        "ip": parse_ip,
+    }
+
+    validated: dict[str, Any] = {}
+    for name, parse in parsers.items():
+        if name not in collected:
+            print(f"  [검증 건너뜀] {name}: 수집 단계에서 실패함")
+            continue
+
+        try:
+            result = parse(collected[name])
+        except ValidationError as exc:
+            # 어떤 필드가 왜 실패했는지 남겨야 원인을 추적할 수 있다.
+            print(f"  [검증 실패] {name}: {exc.error_count()}건의 오류")
+            for error in exc.errors():
+                location = ".".join(str(part) for part in error["loc"])
+                print(f"      - {location}: {error['msg']}")
+            continue
+        except (KeyError, IndexError, ValueError) as exc:
+            # 응답 구조가 예상과 다르거나 값이 규칙에 어긋난 경우
+            print(f"  [구조 오류] {name}: {exc}")
+            continue
+
+        count = len(result) if isinstance(result, list) else 1
+        print(f"  [검증 성공] {name}: {count}건 통과")
+        validated[name] = result
+
+    return validated
+
+
+BAD_SAMPLES = [
+    (
+        "타입 오류 (기온이 숫자가 아닌 문자열)",
+        {
+            "time": "2026-08-03T00:00",
+            "temperature_2m": "매우 더움",
+            "precipitation_probability": 10,
+        },
+    ),
+    (
+        "범위 초과 (기온 999도)",
+        {"time": "2026-08-03T00:00", "temperature_2m": 999.0, "precipitation_probability": 10},
+    ),
+    (
+        "범위 초과 (강수확률 150%)",
+        {"time": "2026-08-03T00:00", "temperature_2m": 25.0, "precipitation_probability": 150},
+    ),
+    (
+        "필수 필드 누락 (time 없음)",
+        {"temperature_2m": 25.0, "precipitation_probability": 10},
+    ),
+]
+
+
+def demo_validation_failure() -> None:
+    """오염된 데이터를 넣어 검증이 막는지 확인한다.
+
+    정상 데이터만 흘려보내면 검증 로직이 일을 하는지 알 수 없다.
+    """
+    for description, payload in BAD_SAMPLES:
+        try:
+            WeatherHourly.model_validate(payload)
+        except ValidationError as exc:
+            error = exc.errors()[0]
+            location = ".".join(str(part) for part in error["loc"])
+            print(f"  [차단 성공] {description}")
+            print(f"      -> {location}: {error['msg']}")
+        else:
+            # 여기에 오면 검증 규칙에 구멍이 있다는 뜻이다.
+            print(f"  [검증 누락] {description} 이(가) 통과해 버렸습니다.")
+
+
 def print_step(number: int, title: str) -> None:
     print(f"\n{'=' * 78}")
     print(f"[{number}단계] {title}")
@@ -115,6 +301,15 @@ async def run_pipeline() -> None:
     print(f"\n  순차 수집: {sequential:.3f}초")
     print(f"  동시 수집: {concurrent:.3f}초")
     print(f"  속도 향상: {sequential / concurrent:.2f}배")
+
+    print_step(2, "스키마 검증 (Pydantic v2)")
+    validated = validate_all(collected)
+    if not validated:
+        print("\n검증을 통과한 데이터가 없어 중단합니다.")
+        return
+
+    print_step(3, "검증 실패 시나리오 확인")
+    demo_validation_failure()
 
     print(f"\n{'=' * 78}")
     print("파이프라인 완료")
