@@ -1,0 +1,21 @@
+# 가상환경
+.venv/
+venv/
+
+# 파이썬 캐시
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# 실행 산출물 (파이프라인 실행 시 재생성됨)
+data/
+docs/
+
+# OS / 에디터
+.DS_Store
+.idea/
+.vscode/
+
+# 개인 작업 메모
+memo.md

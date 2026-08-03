@@ -1,0 +1,14 @@
+[project]
+name = "skala-day1-pipeline"
+version = "0.1.0"
+description = "SKALA Day 1 종합 실습 - 비동기 수집 / Pydantic 검증 / CSV·Parquet 성능 비교"
+requires-python = ">=3.11"
+
+[tool.ruff]
+# 코드 스타일 검사 대상과 기본 규칙
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+# E/W: pycodestyle(스타일), F: pyflakes(미사용 변수·import 등), I: import 정렬
+select = ["E", "W", "F", "I"]
