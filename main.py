@@ -1,15 +1,19 @@
 """SKALA Day 1 종합 실습 (수집 · 검증 · 품질 파이프라인)
-공개 API 3개를 비동기로 동시 수집하고, Pydantic v2로 스키마를 검증한다.
+공개 API 3개를 비동기로 동시 수집하고, Pydantic v2로 스키마를 검증한 뒤,
+CSV와 Parquet 두 형식으로 저장해 성능을 비교한다.
 
 실행: python main.py
 """
 
 import asyncio
 import time
+import timeit
 from datetime import datetime
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable
 
 import httpx
+import pandas as pd
 from pydantic import BaseModel, Field, ValidationError
 
 # 서울(37.5665, 126.9780) 3일치 시간대별 기온·강수확률
@@ -33,6 +37,11 @@ API_ENDPOINTS = {
 
 # 응답이 지연될 때 계속 기다리지 않도록 제한한다(초).
 REQUEST_TIMEOUT = 10.0
+
+DATA_DIR = Path(__file__).resolve().parent / "data"
+
+# 성능 측정 반복 횟수로, 한 번만 재면 값이 크게 흔들려서 여러 번 재고 평균을 낸다.
+BENCH_NUMBER = 7
 
 
 class CollectionError(Exception):
@@ -242,6 +251,89 @@ def validate_all(collected: dict[str, dict[str, Any]]) -> dict[str, Any]:
     return validated
 
 
+def to_dataframe(records: BaseModel | list[BaseModel]) -> pd.DataFrame:
+    """검증된 모델을 DataFrame으로 바꾼다. 단일 모델은 1행짜리 표가 된다."""
+    if isinstance(records, BaseModel):
+        records = [records]
+    return pd.DataFrame([record.model_dump() for record in records])
+
+
+def measure(func: Callable[[], Any]) -> float:
+    """실행 시간을 여러 번 반복 측정해 1회당 평균(초)을 반환한다.
+
+    디스크 캐시나 OS 스케줄링 때문에 한 번만 재면 값이 크게 흔들린다.
+    """
+    return timeit.timeit(func, number=BENCH_NUMBER) / BENCH_NUMBER
+
+
+def benchmark_formats(df: pd.DataFrame, name: str) -> dict[str, Any]:
+    """CSV/Parquet으로 저장하고 쓰기·읽기 시간과 파일 크기를 잰다."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    csv_path = DATA_DIR / f"{name}.csv"
+    parquet_path = DATA_DIR / f"{name}.parquet"
+
+    # index=False: 의미 없는 행 번호가 열로 저장되는 것을 막는다.
+    csv_write = measure(lambda: df.to_csv(csv_path, index=False))
+    parquet_write = measure(lambda: df.to_parquet(parquet_path, index=False))
+    csv_read = measure(lambda: pd.read_csv(csv_path))
+    parquet_read = measure(lambda: pd.read_parquet(parquet_path))
+
+    return {
+        "dataset": name,
+        "rows": len(df),
+        "csv_write_ms": round(csv_write * 1000, 3),
+        "pq_write_ms": round(parquet_write * 1000, 3),
+        "csv_read_ms": round(csv_read * 1000, 3),
+        "pq_read_ms": round(parquet_read * 1000, 3),
+        "csv_KB": round(csv_path.stat().st_size / 1024, 1),
+        "pq_KB": round(parquet_path.stat().st_size / 1024, 1),
+    }
+
+
+def print_dtype_comparison(df: pd.DataFrame, name: str) -> None:
+    """저장 후 다시 읽었을 때 자료형이 보존되는지 비교한다.
+
+    CSV는 값을 전부 텍스트로 적어서 타입 정보가 사라지고 읽을 때 pandas가 다시 추측한다.
+    Parquet은 스키마를 파일 안에 같이 저장하므로 그대로 복원된다.
+    """
+    csv_back = pd.read_csv(DATA_DIR / f"{name}.csv")
+    parquet_back = pd.read_parquet(DATA_DIR / f"{name}.parquet")
+
+    comparison = pd.DataFrame(
+        {"original": df.dtypes, "csv": csv_back.dtypes, "parquet": parquet_back.dtypes}
+    ).astype(str)
+
+    print(f"\n  [{name}] 저장 후 자료형 비교")
+    print(comparison.to_string())
+
+
+def save_and_compare(validated: dict[str, Any]) -> pd.DataFrame:
+    """검증된 데이터를 저장하고 형식별 성능 측정 결과를 표로 돌려준다.
+
+    실제 수집 데이터는 74행뿐이라 파일 열기 같은 고정 비용이 대부분을 차지해
+    형식 간 차이가 드러나지 않는다. 따라서 날씨 데이터를 복제해 규모를 키운
+    데이터셋도 같이 측정하여, 행 수가 늘 때 격차가 어떻게 벌어지는지 확인한다.
+    """
+    results = []
+    frames = {}
+
+    for name, records in validated.items():
+        df = to_dataframe(records)
+        frames[name] = df
+        results.append(benchmark_formats(df, name))
+        print(f"  [저장 완료] {name}: {len(df)}행 -> {name}.csv, {name}.parquet")
+
+    if "weather" in frames:
+        for multiplier in (100, 1000):
+            scaled = pd.concat([frames["weather"]] * multiplier, ignore_index=True)
+            results.append(benchmark_formats(scaled, f"weather_x{multiplier}"))
+            print(f"  [저장 완료] weather_x{multiplier}: {len(scaled)}행 (규모 비교용)")
+
+        print_dtype_comparison(frames["weather"], "weather")
+
+    return pd.DataFrame(results)
+
+
 BAD_SAMPLES = [
     (
         "타입 오류 (기온이 숫자가 아닌 문자열)",
@@ -305,10 +397,16 @@ async def run_pipeline() -> None:
     print_step(2, "스키마 검증 (Pydantic v2)")
     validated = validate_all(collected)
     if not validated:
-        print("\n검증을 통과한 데이터가 없어 중단합니다.")
+        print("\n검증을 통과한 데이터가 없어 저장을 건너뜁니다.")
         return
 
-    print_step(3, "검증 실패 시나리오 확인")
+    print_step(3, "저장 및 CSV vs Parquet 성능 비교")
+    results = save_and_compare(validated)
+    print()
+    print(results.to_string(index=False))
+    print(f"\n  저장 위치: {DATA_DIR}")
+
+    print_step(4, "검증 실패 시나리오 확인")
     demo_validation_failure()
 
     print(f"\n{'=' * 78}")
